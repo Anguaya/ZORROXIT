@@ -1,186 +1,169 @@
 import SwiftUI
 import CryptoKit
 
-@main
-struct PanelApp: App {
-    var body: some Scene { WindowGroup { ContentView() } }
+enum Juego: String, CaseIterable, Identifiable {
+    case ff = "com.dts.freefireth"
+    case ffmax = "com.dts.freefiremax"
+    var id: String { rawValue }
+    var titulo: String { self == .ff ? "Free Fire" : "Free Fire MAX" }
 }
 
-// ===== EDITA AQUÍ SI HACE FALTA =====
-let GAME_ID = "com.dts.freefireth"   // FF Max = com.dts.freefiremax
-
-struct Patch: Identifiable {
-    let prefijo: String
+struct Parche: Identifiable, Hashable {
+    let id: String
     let nombre: String
-    let rutas: [String]
-    var id: String { prefijo }
+    let tipo: String
+    let archivo: URL
 }
 
-let PARCHES: [Patch] = [
-    Patch(prefijo: "holo_", nombre: "Hologramas", rutas: ["Documents/regedit"]),
-    Patch(prefijo: "aim_",  nombre: "Aimbot",     rutas: ["Documents/regedit"])
-]
-// =====================================
+final class Motor: ObservableObject {
+    @Published var juego: Juego = .ff
+    @Published var parches: [Parche] = []
+    @Published var log: String = ""
+    @Published var ocupado = false
 
-func archivos(_ p: Patch) -> [(URL, String)] {
-    let base = Bundle.main.bundleURL
-    let names = (try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []
-    return names.filter { $0.hasPrefix(p.prefijo) && $0.count > p.prefijo.count }
-        .map { (base.appendingPathComponent($0), String($0.dropFirst(p.prefijo.count))) }
-}
+    init() { cargar() }
 
-struct Err: LocalizedError {
-    let msg: String
-    init(_ m: String) { msg = m }
-    var errorDescription: String? { msg }
-}
-
-func sh(_ path: String, _ args: [String]) {
-    var pid: pid_t = 0
-    var argv: [UnsafeMutablePointer<CChar>?] = ([path] + args).map { strdup($0) }
-    argv.append(nil)
-    _ = posix_spawn(&pid, path, nil, nil, argv, environ)
-}
-
-enum E {
-    static let fm = FileManager.default
-    static var docs: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
-    static var bak: URL { docs.appendingPathComponent("backup") }
-
-    static func cont(_ bundle: Bool) -> URL? {
-        let base = bundle ? "/private/var/containers/Bundle/Application"
-                          : "/var/mobile/Containers/Data/Application"
-        guard let ds = try? fm.contentsOfDirectory(atPath: base) else { return nil }
-        for d in ds {
-            let m = base + "/" + d + "/.com.apple.mobile_container_manager.metadata.plist"
-            guard let dict = NSDictionary(contentsOfFile: m),
-                  dict["MCMMetadataIdentifier"] as? String == GAME_ID else { continue }
-            return URL(fileURLWithPath: base + "/" + d)
-        }
-        return nil
-    }
-
-    static func root(_ r: String) -> URL? {
-        if r.hasPrefix("bundle:") {
-            guard let c = cont(true),
-                  let a = (try? fm.contentsOfDirectory(atPath: c.path))?
-                        .first(where: { $0.hasSuffix(".app") }) else { return nil }
-            return c.appendingPathComponent(a).appendingPathComponent(String(r.dropFirst(7)))
-        }
-        return cont(false)?.appendingPathComponent(r)
-    }
-
-    static func hash(_ u: URL) -> String? {
-        guard let d = try? Data(contentsOf: u) else { return nil }
-        return SHA256.hash(data: d).compactMap { String(format: "%02x", $0) }.joined()
-    }
-
-    static func applied(_ p: Patch) -> Bool {
-        let fs = archivos(p)
-        if fs.isEmpty { return false }
-        for r in p.rutas {
-            guard let root = root(r) else { return false }
-            for (src, nombre) in fs {
-                guard let a = hash(src),
-                      let b = hash(root.appendingPathComponent(nombre)),
-                      a == b else { return false }
+    func cargar() {
+        var lista: [Parche] = []
+        if let items = try? FileManager.default.contentsOfDirectory(
+            at: Bundle.main.bundleURL, includingPropertiesForKeys: nil) {
+            for url in items {
+                let n = url.lastPathComponent.lowercased()
+                guard n.contains("holo") || n.contains("aim") else { continue }
+                let tipo = n.contains("holo") ? "Holograma" : "Aimbot"
+                lista.append(Parche(id: url.lastPathComponent,
+                                    nombre: url.lastPathComponent,
+                                    tipo: tipo, archivo: url))
             }
         }
-        return true
+        parches = lista.sorted { $0.tipo < $1.tipo }
     }
 
-    static func set(_ p: Patch, on: Bool) throws {
-        let fs = archivos(p)
-        guard !fs.isEmpty else { throw Err("No hay archivos con prefijo \(p.prefijo)") }
-        for r in p.rutas {
-            guard let root = root(r) else { throw Err("No encuentro la ruta \(r)") }
-            if on { try fm.createDirectory(at: root, withIntermediateDirectories: true) }
-            let bd = bak.appendingPathComponent(p.prefijo)
-                .appendingPathComponent(r.replacingOccurrences(of: "/", with: "_")
-                                         .replacingOccurrences(of: ":", with: "_"))
-            try fm.createDirectory(at: bd, withIntermediateDirectories: true)
-            for (src, nombre) in fs {
-                let dest = root.appendingPathComponent(nombre)
-                let b = bd.appendingPathComponent(nombre)
-                let marca = bd.appendingPathComponent(nombre + ".nuevo")
-                if on {
-                    if fm.fileExists(atPath: dest.path) {
-                        if !fm.fileExists(atPath: b.path) { try fm.copyItem(at: dest, to: b) }
-                    } else if !fm.fileExists(atPath: marca.path) {
-                        fm.createFile(atPath: marca.path, contents: Data())
-                    }
-                    try? fm.removeItem(at: dest)
-                    try fm.copyItem(at: src, to: dest)
-                    try? fm.setAttributes([.posixPermissions: 0o644,
-                                           .ownerAccountName: "mobile",
-                                           .groupOwnerAccountName: "mobile"],
-                                          ofItemAtPath: dest.path)
-                } else {
-                    if fm.fileExists(atPath: marca.path) {
-                        try? fm.removeItem(at: dest)
-                        try? fm.removeItem(at: marca)
-                    } else if fm.fileExists(atPath: b.path) {
-                        try? fm.removeItem(at: dest)
-                        try fm.copyItem(at: b, to: dest)
+    func contenedor(_ bundleID: String) -> String? {
+        guard let cls = NSClassFromString("MCMAppDataContainer") as? NSObject.Type else { return nil }
+        let sel = NSSelectorFromString("containerWithIdentifier:error:")
+        guard let obj = cls.perform(sel, with: bundleID, with: nil)?.takeUnretainedValue() else { return nil }
+        return (obj as AnyObject).value(forKey: "containerPath") as? String
+    }
+
+    func estado(_ p: Parche) -> String {
+        guard let base = contenedor(juego.rawValue) else { return "juego no encontrado" }
+        let destino = URL(fileURLWithPath: base)
+            .appendingPathComponent("Documents/regedit")
+            .appendingPathComponent(p.archivo.lastPathComponent)
+        guard let a = try? Data(contentsOf: p.archivo),
+              let b = try? Data(contentsOf: destino) else { return "no instalado" }
+        return SHA256.hash(data: a) == SHA256.hash(data: b) ? "instalado" : "no instalado"
+    }
+
+    func instalar(_ p: Parche) {
+        ocupado = true
+        DispatchQueue.global().async {
+            var out = ""
+            defer { DispatchQueue.main.async { self.log = out; self.ocupado = false } }
+            guard let base = self.contenedor(self.juego.rawValue) else {
+                out = "No se encontró \(self.juego.titulo). ¿Está instalado?"
+                return
+            }
+            let docs = URL(fileURLWithPath: base).appendingPathComponent("Documents")
+            let regedit = docs.appendingPathComponent("regedit")
+            let backup = docs.appendingPathComponent("regedit_backup")
+            do {
+                try FileManager.default.createDirectory(at: regedit, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+                let destino = regedit.appendingPathComponent(p.archivo.lastPathComponent)
+                if FileManager.default.fileExists(atPath: destino.path) {
+                    let copia = backup.appendingPathComponent(p.archivo.lastPathComponent + ".orig")
+                    if !FileManager.default.fileExists(atPath: copia.path) {
+                        try FileManager.default.copyItem(at: destino, to: copia)
                     }
                 }
+                try? FileManager.default.removeItem(at: destino)
+                try FileManager.default.copyItem(at: p.archivo, to: destino)
+                try "1".write(to: destino.appendingPathExtension("nuevo"),
+                              atomically: true, encoding: .utf8)
+                out = "OK: \(p.archivo.lastPathComponent) instalado en \(self.juego.titulo).\nAbre el juego."
+            } catch {
+                out = "Error: \(error.localizedDescription)"
             }
         }
+    }
+
+    func quitar(_ p: Parche) {
+        ocupado = true
+        DispatchQueue.global().async {
+            var out = ""
+            defer { DispatchQueue.main.async { self.log = out; self.ocupado = false } }
+            guard let base = self.contenedor(self.juego.rawValue) else {
+                out = "No se encontró \(self.juego.titulo)."
+                return
+            }
+            let docs = URL(fileURLWithPath: base).appendingPathComponent("Documents")
+            let destino = docs.appendingPathComponent("regedit")
+                .appendingPathComponent(p.archivo.lastPathComponent)
+            let copia = docs.appendingPathComponent("regedit_backup")
+                .appendingPathComponent(p.archivo.lastPathComponent + ".orig")
+            try? FileManager.default.removeItem(at: destino)
+            try? FileManager.default.removeItem(at: destino.appendingPathExtension("nuevo"))
+            if FileManager.default.fileExists(atPath: copia.path) {
+                try? FileManager.default.copyItem(at: copia, to: destino)
+                out = "Restaurado original de \(p.archivo.lastPathComponent)"
+            } else {
+                out = "Parche quitado"
+            }
+        }
+    }
+
+    func cerrarJuego() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+        p.arguments = ["FreeFire", "FreeFireMax"]
+        try? p.run()
+        log = "Juego cerrado"
     }
 }
 
 struct ContentView: View {
-    @State private var on: Set<String> = []
-    @State private var log = ""
-    @State private var err: String?
-
+    @StateObject var m = Motor()
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
-                Section("Juego: \(GAME_ID)") {
-                    ForEach(PARCHES) { p in
-                        Toggle(p.nombre, isOn: Binding(
-                            get: { on.contains(p.id) },
-                            set: { v in run(p, v) }
-                        ))
+                Section("Juego") {
+                    Picker("Juego", selection: $m.juego) {
+                        ForEach(Juego.allCases) { Text($0.titulo).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section("Parches") {
+                    if m.parches.isEmpty { Text("No hay parches dentro de la app.") }
+                    ForEach(m.parches) { p in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(p.tipo).font(.headline)
+                            Text(p.nombre).font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Button("Instalar") { m.instalar(p) }.buttonStyle(.borderedProminent)
+                                Button("Quitar") { m.quitar(p) }.buttonStyle(.bordered)
+                                Spacer()
+                                Text(m.estado(p)).font(.caption2)
+                            }
+                        }
                     }
                 }
-                Section("Registro") {
-                    ScrollView {
-                        Text(log).font(.caption2.monospaced())
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(height: 150)
+                Section("Consola") {
+                    Text(m.log.isEmpty ? "—" : m.log)
+                        .font(.system(.caption, design: .monospaced))
+                }
+                Section {
+                    Button("Cerrar juego") { m.cerrarJuego() }
                 }
             }
-            .navigationTitle("Mi Panel")
-            .toolbar {
-                Button("Restaurar todo") {
-                    for p in PARCHES where on.contains(p.id) { run(p, false) }
-                }
-            }
+            .navigationTitle("FFPanel")
+            .overlay { if m.ocupado { ProgressView() } }
         }
-        .onAppear(perform: refresh)
-        .alert("Error", isPresented: Binding(get: { err != nil },
-                                            set: { if !$0 { err = nil } })) {
-            Button("OK") {}
-        } message: { Text(err ?? "") }
     }
+}
 
-    func run(_ p: Patch, _ v: Bool) {
-        do {
-            try E.set(p, on: v)
-            add((v ? "ON  " : "OFF ") + p.nombre)
-            sh("/usr/bin/killall", ["FreeFire"])
-            sh("/usr/bin/killall", ["FreeFireMax"])
-        } catch {
-            err = error.localizedDescription
-        }
-        refresh()
-    }
-
-    func refresh() { on = Set(PARCHES.filter { E.applied($0) }.map(\.id)) }
-
-    func add(_ s: String) {
-        log = String((s + "\n" + log).prefix(4000))
-    }
+@main
+struct PanelApp: App {
+    var body: some Scene { WindowGroup { ContentView() } }
 }
